@@ -9,7 +9,7 @@ import ServiceManagement
 let arguments = CommandLine.arguments
 /// Options that run inside the app itself (see DriftflowApp); anything else starting with "--" is
 /// a command-line tool below.
-let guiOptions: Set<String> = ["--scratch-test", "--hud-demo", "--demo", "--snapshot", "--mic-test", "--tap-test", "--perf-test", "--stack-demo"]
+let guiOptions: Set<String> = ["--scratch-test", "--paste-test", "--hud-demo", "--demo", "--snapshot", "--mic-test", "--tap-test", "--perf-test", "--stack-demo"]
 
 if let index = arguments.firstIndex(of: "--transcribe"), index + 1 < arguments.count {
     let path = arguments[index + 1]
@@ -254,7 +254,7 @@ if let index = arguments.firstIndex(of: "--transcribe"), index + 1 < arguments.c
     AppLog.noteHowLastSessionEnded()
     AppLog.info("Dictation started (hold · microphone Test Mic · in TextEdit)")
     AppLog.error("Microphone disconnected: test")
-    print(AppLog.report())
+    print(AppLog.report(characters: AppLog.chatSize))
     exit(0)
 } else if arguments.contains("--smart-test") {
     // Group C logic without a microphone: snippets, per-app rules, plain text, correction learning

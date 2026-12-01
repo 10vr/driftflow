@@ -41,6 +41,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
            let pid = pid_t(CommandLine.arguments[index + 2]) {
             let file = URL(fileURLWithPath: CommandLine.arguments[index + 1])
             Task { await Self.scratchTest(to: file, target: pid) }
+        } else if let index = CommandLine.arguments.firstIndex(of: "--paste-test"), index + 4 < CommandLine.arguments.count,
+                  let pid = pid_t(CommandLine.arguments[index + 2]), let cases = Int(CommandLine.arguments[index + 4]) {
+            let file = URL(fileURLWithPath: CommandLine.arguments[index + 1])
+            let results = URL(fileURLWithPath: CommandLine.arguments[index + 3])
+            DispatchQueue.main.asyncAfter(deadline: .now() + 180) { exit(3) }
+            Task { await Self.pasteTest(to: file, target: pid, results: results, cases: cases) }
         } else if let index = CommandLine.arguments.firstIndex(of: "--hud-demo"), index + 1 < CommandLine.arguments.count {
             let directory = URL(fileURLWithPath: CommandLine.arguments[index + 1])
             Task { await DictationController.shared.runHUDDemo(to: directory) }
@@ -197,6 +203,68 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let refused = !inserter.remove(typed, insertedAt: at2)
             try? await Task.sleep(for: .milliseconds(300))
             check("\(method) edited-refused", refused && text() == edited && edited.hasSuffix("!"), "refused=\(refused) now \"\(text())\"")
+        }
+    }
+
+    /// Developer aid (`--paste-test <file> <pid> <results> <cases>`): pastes a dictation into a
+    /// throwaway test app `pid` (which must be in front) once per case, with something else on the
+    /// clipboard each time. The test app reads the clipboard the way a slow app might (once at once,
+    /// twice, or late) and writes what it pasted to `results`. Checks the dictation is what landed,
+    /// and that your clipboard comes back, and when. Your own clipboard is put back at the end.
+    @MainActor
+    static func pasteTest(to file: URL, target pid: pid_t, results: URL, cases: Int) async {
+        var lines: [String] = []
+        let board = NSPasteboard.general
+        let yours: [NSPasteboardItem] = (board.pasteboardItems ?? []).map { item in
+            let copy = NSPasteboardItem()
+            for type in item.types { if let data = item.data(forType: type) { copy.setData(data, forType: type) } }
+            return copy
+        }
+        var ours = board.changeCount // the clipboard as this test last left it
+        defer {
+            // Unless you copied something during the test, which is left as it is.
+            if board.changeCount == ours {
+                board.clearContents()
+                if !yours.isEmpty { board.writeObjects(yours) }
+            }
+            try? lines.joined(separator: "\n").appending("\n").write(to: file, atomically: true, encoding: .utf8)
+            NSApp.terminate(nil)
+        }
+        func targetInFront() -> Bool { NSWorkspace.shared.frontmostApplication?.processIdentifier == pid }
+        guard Permissions.accessibilityGranted, targetInFront() else {
+            lines.append("SKIP: needs Accessibility access and the test window in front")
+            return
+        }
+        let inserter = TextInserter.shared
+        inserter.testTargetPID = pid
+        for index in 0..<cases {
+            guard targetInFront() else { lines.append("ABORT: the test window lost focus"); return }
+            guard board.changeCount == ours else { lines.append("ABORT: something else was copied during the test"); return }
+            let old = "Old clipboard \(index)"
+            board.clearContents()
+            board.setString(old, forType: .string)
+            let dictated = "Dictated sentence \(index), meet at five."
+            let sent = ContinuousClock.now
+            _ = inserter.insert(dictated, method: .paste, restoreClipboard: true)
+            // Reading the clipboard here would read our own promise: watch its change count instead.
+            let promised = board.changeCount
+            var back: Duration?
+            while ContinuousClock.now - sent < .seconds(12) {
+                if board.changeCount != promised { back = ContinuousClock.now - sent; break }
+                try? await Task.sleep(for: .milliseconds(5))
+            }
+            let restored = back != nil && board.string(forType: .string) == old
+            guard restored else { lines.append("ABORT: something else was copied during the test"); return }
+            ours = board.changeCount
+            try? await Task.sleep(for: .seconds(2.5)) // let a late second read land
+            let row = ((try? String(contentsOf: results, encoding: .utf8)) ?? "")
+                .split(separator: "\n").map { $0.split(separator: "\t", omittingEmptySubsequences: false) }
+                .first { $0.first.map(String.init) == String(index) }
+            let mode = row.map { String($0[1]) } ?? "?"
+            let landed = row.map { $0.count > 2 ? String($0[2]) : "" } ?? "<nothing pasted>"
+            let ms = back.map { $0.components.seconds * 1000 + $0.components.attoseconds / 1_000_000_000_000_000 }
+            lines.append("\(landed == dictated && restored ? "PASS" : "FAIL") \(mode): pasted \"\(landed)\"; "
+                + (restored ? "clipboard back after \(ms ?? 0) ms" : "clipboard NOT back"))
         }
     }
 

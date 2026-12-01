@@ -21,8 +21,9 @@ enum InsertionMethod: String, CaseIterable, Identifiable {
 /// Inserts text into the focused app with no fixed sleeps on the critical path.
 ///
 /// Paste mode puts a *promised* item on the clipboard and sends ⌘V straight away. The target app
-/// pulls the text through `pasteboard(_:item:provideDataForType:)`, which tells us the paste has
-/// landed, so the user's clipboard is restored right after, instead of guessing with a timer.
+/// pulls the text through `pasteboard(_:item:provideDataForType:)`, which tells us it has the text.
+/// The user's clipboard goes back once the text shows up in the text box (see `watchLanding`): a
+/// busy app may read the clipboard more than once, and its last read must still get the dictation.
 @MainActor
 final class TextInserter: NSObject, NSPasteboardItemDataProvider {
     static let shared = TextInserter()
@@ -53,6 +54,9 @@ final class TextInserter: NSObject, NSPasteboardItemDataProvider {
     private(set) var pasteTaken: Bool?
     private var pasteCount = 0
     private var pasteSentAt: ContinuousClock.Instant?
+    /// The app the pending paste went to, and the wait for the text to show up there.
+    private var pasteTarget: pid_t?
+    private var landingWatch: Task<Void, Never>?
     /// Called when the app reads the last paste's text, however late.
     var onPasteTaken: (() -> Void)?
 
@@ -139,6 +143,7 @@ final class TextInserter: NSObject, NSPasteboardItemDataProvider {
     private func paste(_ text: String, restoreClipboard: Bool) {
         restoreNow() // a previous paste still waiting to restore gives the clipboard back first
         pastingRemotely = Self.frontmostIsRemoteDesktop
+        pasteTarget = testTargetPID ?? NSWorkspace.shared.frontmostApplication?.processIdentifier
         remoteViewerRead = false
         pasteCount += 1
         pasteTaken = restoreClipboard && !pastingRemotely ? false : nil
@@ -222,16 +227,15 @@ final class TextInserter: NSObject, NSPasteboardItemDataProvider {
                     if self.remotePaste != nil { self.scheduleRemotePaste(after: 0.15) }
                     return
                 }
-                // The app has the text. It may ask for more representations within the same paste,
-                // so give it a moment before handing the clipboard back.
+                // The app has the text. Your clipboard goes back once it shows up in the text box.
+                let after = self.pasteSentAt.map { ContinuousClock.now - $0 } ?? .zero
                 if self.pasteTaken == false {
                     self.pasteTaken = true
-                    let after = self.pasteSentAt.map { ContinuousClock.now - $0 } ?? .zero
-                    AppLog.info("The pasted text was read \(after.components.seconds * 1000 + after.components.attoseconds / 1_000_000_000_000_000) ms after ⌘V")
+                    AppLog.info("The pasted text was read \(Self.milliseconds(after)) ms after ⌘V")
                     self.onPasteTaken?()
                     self.onPasteTaken = nil
                 }
-                self.scheduleRestore(after: 0.12)
+                if self.landingWatch == nil, self.savedItems != nil { self.watchLanding(readAfter: after) }
             }
         }
         if Thread.isMainThread { provide() } else { DispatchQueue.main.sync(execute: provide) }
@@ -244,19 +248,172 @@ final class TextInserter: NSObject, NSPasteboardItemDataProvider {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
-    func restoreNow() {
+    /// Gives your clipboard back now. False if there was nothing to give back, or you copied
+    /// something else in the meantime (which is left alone).
+    @discardableResult
+    func restoreNow() -> Bool {
         if remotePaste != nil { sendRemotePaste() } // don't lose a paste still on its way
         restoreWork?.cancel()
         restoreWork = nil
-        guard let saved = savedItems else { return }
+        landingWatch?.cancel()
+        landingWatch = nil
+        guard let saved = savedItems else { return false }
         savedItems = nil
         // Leave the clipboard alone if the user copied something else in the meantime.
-        guard pasteboard.changeCount == promiseChangeCount else { return }
+        guard pasteboard.changeCount == promiseChangeCount else { return false }
         pasteboard.clearContents()
         // A password (marked concealed/transient by password managers) isn't put back: they clear
         // it on a timer, and writing it again would look like a fresh copy and keep it around.
-        let secret = saved.contains { $0.types.contains(Self.concealedType) || $0.types.contains(Self.transientType) }
-        if !saved.isEmpty, !secret { pasteboard.writeObjects(saved) }
+        if !saved.isEmpty, !Self.isSecret(saved) { pasteboard.writeObjects(saved) }
+        return true
+    }
+
+    private static func isSecret(_ items: [NSPasteboardItem]) -> Bool {
+        items.contains { $0.types.contains(concealedType) || $0.types.contains(transientType) }
+    }
+
+    // MARK: Waiting for the paste to land
+
+    /// The app has read the dictation. Your clipboard goes back once the dictation shows up in the
+    /// text box, not straight away: a busy app (Claude, other Electron apps) may look at the
+    /// clipboard first and read it again to paste a moment later, and would then paste your old
+    /// clipboard instead of the dictation. Where the text box can't be read, the dictation stays on
+    /// the clipboard for 1.5 s after the read, or three times as long as the app took to read it.
+    private func watchLanding(readAfter: Duration) {
+        restoreWork?.cancel() // the safety net for an app that never reads
+        restoreWork = nil
+        let paste = pasteCount
+        let needle = Self.landingNeedle(promisedText)
+        let pid = pasteTarget
+        let sentAt = pasteSentAt ?? .now
+        let readAt = ContinuousClock.now
+        let blindWait = max(Duration.milliseconds(1500), readAfter * 3)
+        // Seen not to have landed yet: worth waiting longer for a slow app.
+        let watchedWait = max(blindWait, .seconds(4))
+        let latest = max(sentAt + .seconds(8), readAt + .milliseconds(1500))
+        landingWatch = Task { [weak self] in
+            var readable = false // the text box answered at least once (or was too busy to answer in time)
+            var landedAt: ContinuousClock.Instant?
+            while !Task.isCancelled {
+                if let pid, !needle.isEmpty {
+                    let reading = await Task.detached(priority: .userInitiated) {
+                        Self.textBeforeCaret(pid: pid, length: needle.utf16.count * 2 + 32)
+                    }.value
+                    switch reading {
+                    case .text(let before):
+                        readable = true
+                        if Self.normalized(before).hasSuffix(needle) { landedAt = .now }
+                    case .busy:
+                        readable = true
+                    case .unreadable:
+                        break
+                    }
+                }
+                if landedAt != nil || ContinuousClock.now >= min(readAt + (readable ? watchedWait : blindWait), latest) { break }
+                try? await Task.sleep(for: .milliseconds(40))
+            }
+            guard !Task.isCancelled, let self, self.pasteCount == paste else { return }
+            let old = readable && landedAt == nil ? self.savedItems.flatMap { Self.isSecret($0) ? nil : $0.first?.string(forType: .string) } : nil
+            let restored = self.restoreNow()
+            let took = Self.milliseconds((landedAt ?? .now) - sentAt)
+            AppLog.info(!restored ? "Clipboard left as it is: something else was copied meanwhile"
+                : landedAt != nil ? "Clipboard back: the dictation was in the text box \(took) ms after ⌘V"
+                : readable ? "Clipboard back \(took) ms after ⌘V: the dictation hadn't shown up in the text box"
+                : "Clipboard back \(took) ms after ⌘V (the text box can't be read)")
+            if restored, let old, let pid { self.noteIfOldClipboardLands(old, pid: pid, paste: paste, sentAt: sentAt) }
+        }
+    }
+
+    /// After giving your clipboard back without seeing the dictation land: notes in the log if the
+    /// app then pastes your old clipboard instead (never what it was).
+    private func noteIfOldClipboardLands(_ old: String, pid: pid_t, paste: Int, sentAt: ContinuousClock.Instant) {
+        let needle = Self.landingNeedle(old)
+        guard !needle.isEmpty else { return }
+        Task { [weak self] in
+            let until = ContinuousClock.now + .seconds(3)
+            while ContinuousClock.now < until {
+                try? await Task.sleep(for: .milliseconds(100))
+                guard let self, self.pasteCount == paste else { return }
+                let reading = await Task.detached(priority: .utility) {
+                    Self.textBeforeCaret(pid: pid, length: needle.utf16.count * 2 + 32)
+                }.value
+                if case .text(let before) = reading, Self.normalized(before).hasSuffix(needle) {
+                    AppLog.error("The app pasted the clipboard from before the dictation, \(Self.milliseconds(.now - sentAt)) ms after ⌘V")
+                    return
+                }
+            }
+        }
+    }
+
+    private enum Reading {
+        case text(String)
+        /// The app didn't answer in time.
+        case busy
+        /// No text box whose text can be read.
+        case unreadable
+    }
+
+    /// The text just before the caret (up to `length` UTF-16 units) in app `pid`'s focused text box.
+    nonisolated private static func textBeforeCaret(pid: pid_t, length: Int) -> Reading {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.15)
+        var focused: CFTypeRef?
+        let gotFocus = AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &focused)
+        if gotFocus == .cannotComplete { return .busy }
+        guard gotFocus == .success, let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return .unreadable }
+        let element = focused as! AXUIElement
+        AXUIElementSetMessagingTimeout(element, 0.15)
+        var range: CFTypeRef?
+        let gotRange = AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &range)
+        if gotRange == .cannotComplete { return .busy }
+        var selection = CFRange()
+        guard gotRange == .success, let range, CFGetTypeID(range) == AXValueGetTypeID(),
+              AXValueGetValue(range as! AXValue, .cfRange, &selection),
+              selection.location >= 0, selection.location < Int(Int32.max) else { return .unreadable }
+        let caret = selection.location
+        let start = max(0, caret - length)
+        var wanted = CFRange(location: start, length: caret - start)
+        if let request = AXValueCreate(.cfRange, &wanted) {
+            var result: CFTypeRef?
+            let got = AXUIElementCopyParameterizedAttributeValue(element, kAXStringForRangeParameterizedAttribute as CFString, request, &result)
+            if got == .success, let text = result as? String { return .text(text) }
+            if got == .cannotComplete { return .busy }
+        }
+        var value: CFTypeRef?
+        let gotValue = AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &value)
+        if gotValue == .cannotComplete { return .busy }
+        guard gotValue == .success, let text = value as? String else { return .unreadable }
+        let units = Array(text.utf16)
+        guard caret <= units.count else { return .unreadable }
+        return .text(String(decoding: units[start..<caret], as: UTF16.self))
+    }
+
+    /// What marks the dictation in the text box: the end of its last line, as `normalized`.
+    nonisolated private static func landingNeedle(_ text: String) -> String {
+        let line = text.split(whereSeparator: \.isNewline).map { normalized($0) }.last { !$0.isEmpty } ?? ""
+        return String(line.suffix(24))
+    }
+
+    /// Text compared the way apps may change it on the way in: runs of spaces, line breaks and
+    /// non-breaking spaces become one space (none at the ends), and curly quotes straight ones.
+    nonisolated private static func normalized(_ text: some StringProtocol) -> String {
+        var out = ""
+        var space = false
+        for character in text {
+            if character.isWhitespace { space = true; continue }
+            if space, !out.isEmpty { out.append(" ") }
+            space = false
+            switch character {
+            case "\u{2018}", "\u{2019}": out.append("'")
+            case "\u{201C}", "\u{201D}": out.append("\"")
+            default: out.append(character)
+            }
+        }
+        return out
+    }
+
+    nonisolated private static func milliseconds(_ duration: Duration) -> Int64 {
+        duration.components.seconds * 1000 + duration.components.attoseconds / 1_000_000_000_000_000
     }
 
     private func snapshot() -> [NSPasteboardItem] {

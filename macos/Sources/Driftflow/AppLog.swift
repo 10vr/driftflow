@@ -78,27 +78,39 @@ enum AppLog {
             + "\(String(cString: chip)) · \(memory) GB"
     }
 
-    /// Everything that helps diagnose a problem, ready to paste into a message: the system
-    /// summary, Driftflow's recent crash reports (summarised), and the log of past sessions
-    /// (this file and the one before it, up to `lines` lines).
-    static func report(lines count: Int = 5_000, fullCrashReports: Bool = false) -> String {
+    /// Everything that helps diagnose a problem: the system summary, Driftflow's recent crash
+    /// reports (summarised), and the log of past sessions (this file and the one before it): its
+    /// newest lines, as many as fit in `characters`.
+    static func report(characters budget: Int = .max, fullCrashReports: Bool = false) -> String {
         queue.sync {} // let pending lines land first
         let older = (try? String(contentsOf: url.appendingPathExtension("1"), encoding: .utf8)) ?? ""
         let current = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
         let lines = (older + current).split(separator: "\n", omittingEmptySubsequences: true)
         let crashes = CrashReports.recent()
-        var text = "\(systemSummary)\nLog: \(url.path) (\(min(lines.count, count)) of \(lines.count) lines)\n"
-        text += "\n== Crash reports (last 14 days): \(crashes.isEmpty ? "none" : String(crashes.count)) ==\n"
+        var head = "\n== Crash reports (last 14 days): \(crashes.isEmpty ? "none" : String(crashes.count)) ==\n"
         for crash in crashes {
-            text += "\n" + (fullCrashReports ? crash.full : crash.summary) + "\n"
+            head += "\n" + (fullCrashReports ? crash.full : crash.summary) + "\n"
         }
-        text += "\n== Log ==\n" + lines.suffix(count).joined(separator: "\n") + "\n"
-        return text
+        head += "\n== Log ==\n"
+        var room = budget - head.count - 400 // the first lines
+        var kept = 0
+        for line in lines.reversed() {
+            room -= line.count + 1
+            if room < 0 { break }
+            kept += 1
+        }
+        let which = kept == lines.count ? "all \(lines.count) lines"
+            : "the newest \(kept) of \(lines.count) lines; Save Report… in Settings › General has them all"
+        return "\(systemSummary)\nLog: \(url.path) (\(which))\n" + head + lines.suffix(kept).joined(separator: "\n") + "\n"
     }
+
+    /// Copy Log: short enough to paste into a chat message whole (WhatsApp, Slack and Teams cut
+    /// longer ones off, which used to lose the newest lines).
+    static let chatSize = 25_000
 
     static func copyToClipboard() {
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(report(), forType: .string)
+        NSPasteboard.general.setString(report(characters: chatSize), forType: .string)
     }
 
     /// Writes the complete report (every log line kept, full crash reports) to a file you choose.
@@ -110,7 +122,7 @@ enum AppLog {
         NSApp.activate()
         guard panel.runModal() == .OK, let destination = panel.url else { return }
         do {
-            try report(lines: .max, fullCrashReports: true).write(to: destination, atomically: true, encoding: .utf8)
+            try report(fullCrashReports: true).write(to: destination, atomically: true, encoding: .utf8)
             NSWorkspace.shared.activateFileViewerSelecting([destination])
         } catch {
             NSAlert(error: error).runModal()

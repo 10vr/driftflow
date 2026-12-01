@@ -242,10 +242,11 @@ HotKeyMonitor (left/right-aware modifiers or a Carbon hot key)
 - `Driftflow --rescue-roundtrip <file>`: failed-dictation audio save → load → transcribe → delete.
 - `open -a Driftflow --args --mic-test <file>`: records 0.5 s from every microphone through the real capture path.
 - `open -n -g -a Driftflow --args --scratch-test <file> <pid>`: types into a throwaway text app (keystrokes sent to that process only), then checks "scratch that" removes it and refuses when the text was edited.
+- `open -n -g -W build.noindex/Driftflow.app --args --paste-test <file> <pid> <results> <cases>`: pastes a dictation into a throwaway test app that reads the clipboard the way a slow app might (once, twice with a gap, or late, with or without a readable text box; it writes what it pasted to `<results>`), each time over something else on the clipboard. Checks the dictation is what landed and when your clipboard came back; puts your own clipboard back afterwards unless you copied something meanwhile.
 - `open -n -a Driftflow --args --hud-demo <dir>`: captures the pill over black and white backdrops, appearing and with the ✕/✓ buttons (`DRIFTFLOW_GLASS=regular` shows the old adaptive glass, `DRIFTFLOW_DEMO_IDLE=<s>` only the idle pill, `DRIFTFLOW_DEMO_TOAST=1` the "stack full" messages).
 - `Driftflow --login-status`: whether macOS will open Driftflow at login.
 - `Driftflow --mic-priority-test`: which microphone the priority list picks, with this Mac's real devices.
-- `DRIFTFLOW_LOG_PATH=<scratch file> Driftflow --log-test`: checks how the last session ended, writes two lines through the support log and prints what Copy Log would copy: the log of past sessions plus summaries of Driftflow's crash reports from the last 14 days (never touches the real log in `~/Library/Logs/Driftflow`).
+- `DRIFTFLOW_LOG_PATH=<scratch file> Driftflow --log-test`: checks how the last session ended, writes two lines through the support log and prints what Copy Log would copy: the newest log lines that fit in a chat message (25,000 characters) plus summaries of Driftflow's crash reports from the last 14 days (never touches the real log in `~/Library/Logs/Driftflow`).
 - `Driftflow --smart-test`: snippets, app/website rules, plain text, correction learning and the AI Style answer check (46 cases).
 - `Driftflow --style-test TestData/styles.txt [clean|professional|casual]`: 37 dictations (questions, requests, prompt injections, self-corrections) through the real AI Style rewrite, with timings.
 - `Driftflow --edit-test`: voice editing's rewrite on typical instructions.

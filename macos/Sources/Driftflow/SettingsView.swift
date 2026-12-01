@@ -188,7 +188,7 @@ private struct GeneralPane: View {
             } header: {
                 Text("Troubleshooting")
             } footer: {
-                Text("If something goes wrong, Copy Log and paste it into your message (also in the menu bar menu): it includes past sessions and any recent crash reports. Save Report… writes everything to a file. The log records what Driftflow did, never what you dictated.")
+                Text("If something goes wrong, Copy Log and paste it into your message (also in the menu bar menu): it copies the newest part of the log, short enough for a chat message, and any recent crash reports. Save Report… writes everything to a file to attach instead. The log records what Driftflow did, never what you dictated.")
                     .foregroundStyle(.secondary)
             }
 
@@ -645,7 +645,7 @@ private struct OutputPane: View {
             } header: {
                 Text("Advanced")
             } footer: {
-                Text("Paste restores your clipboard the moment the app has read the text. Use “Type characters” for apps that mangle pastes.")
+                Text("Paste puts your clipboard back as soon as the text shows up in the app (or a moment later where Driftflow can't see it). Use “Type characters” for apps that mangle pastes.")
                     .foregroundStyle(.secondary)
             }
         }
