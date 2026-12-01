@@ -7,6 +7,15 @@
         <language>en</language>
         <!-- releases, newest first -->
         <item>
+            <title>Driftflow 0.2.30</title>
+            <pubDate>Tue, 01 Dec 2026 12:06:25 GMT</pubDate>
+            <sparkle:version>202612012006</sparkle:version>
+            <sparkle:shortVersionString>0.2.30</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
+            <description><![CDATA[<p>Fixed dictations sometimes pasting something you copied earlier instead of what you said, in apps that are slow to paste, like Claude. Copy Log now fits in a chat message and keeps the newest lines.</p>]]></description>
+            <enclosure url="https://github.com/10vr/driftflow/releases/download/v0.2.30/Driftflow-0.2.30-macOS.zip" type="application/octet-stream" sparkle:edSignature="YvQkeHjp88WmppC3FUSZp2irDqTOh9x2OE2Gx0MqdGVlBBWypbgitygd/E5kUL0FJv0gez8U3jeiB8LKskX7Cw==" length="18275423"/>
+        </item>
+        <item>
             <title>Driftflow 0.2.29</title>
             <pubDate>Fri, 20 Nov 2026 02:09:19 GMT</pubDate>
             <sparkle:version>202611201008</sparkle:version>
